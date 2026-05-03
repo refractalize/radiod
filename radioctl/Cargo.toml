@@ -1,0 +1,8 @@
+[package]
+name = "radioctl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+zbus = { workspace = true, features = ["async-io", "blocking-api"] }
+clap = { version = "4", features = ["derive"] }

@@ -1,0 +1,11 @@
+[Unit]
+Description=radiod internet radio daemon
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/radiod
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
