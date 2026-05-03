@@ -3,11 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 
+use crate::config::Preset;
+use crate::dbus::presets_iface::emit_current_preset_changed;
 use crate::mpv_ipc::{MpvCommand, MpvEvent, MpvIpc};
 use crate::player::{PlaybackStatus, PlayerState};
 
@@ -15,12 +17,45 @@ const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 
 pub struct PlayerIface {
     pub state: Arc<Mutex<PlayerState>>,
+    pub presets: Arc<RwLock<Vec<Preset>>>,
 }
 
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
 impl PlayerIface {
-    async fn next(&self) {}
-    async fn previous(&self) {}
+    async fn next(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let next = {
+            let current = self.state.lock().await.current_preset.clone();
+            let presets = self.presets.read().await;
+            if presets.is_empty() {
+                return;
+            }
+            let idx = current
+                .and_then(|name| presets.iter().position(|p| p.name == name))
+                .map(|i| (i + 1) % presets.len())
+                .unwrap_or(0);
+            let p = &presets[idx];
+            (p.name.clone(), p.url.clone())
+        };
+        play_preset_url(next.0, next.1, self.state.clone(), emitter.connection()).await;
+    }
+
+    async fn previous(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        let prev = {
+            let current = self.state.lock().await.current_preset.clone();
+            let presets = self.presets.read().await;
+            if presets.is_empty() {
+                return;
+            }
+            let idx = current
+                .and_then(|name| presets.iter().position(|p| p.name == name))
+                .map(|i| (i + presets.len() - 1) % presets.len())
+                .unwrap_or(0);
+            let p = &presets[idx];
+            (p.name.clone(), p.url.clone())
+        };
+        play_preset_url(prev.0, prev.1, self.state.clone(), emitter.connection()).await;
+    }
+
     async fn seek(&self, _offset: i64) {}
 
     async fn play(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
@@ -31,7 +66,7 @@ impl PlayerIface {
                 None
             } else {
                 match guard.play().await {
-                    Ok(()) => start_task_args(&mut guard),
+                    Ok(()) => guard.take_task_args(),
                     Err(e) => {
                         tracing::warn!("Play failed: {e}");
                         return;
@@ -53,6 +88,7 @@ impl PlayerIface {
     async fn stop(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         self.state.lock().await.stop().await;
         let _ = self.playback_status_changed(&emitter).await;
+        emit_current_preset_changed(emitter.connection()).await;
     }
 
     async fn play_pause(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
@@ -68,7 +104,7 @@ impl PlayerIface {
                     None
                 }
                 PlaybackStatus::Stopped => match guard.play().await {
-                    Ok(()) => start_task_args(&mut guard),
+                    Ok(()) => guard.take_task_args(),
                     Err(e) => {
                         tracing::warn!("PlayPause play failed: {e}");
                         None
@@ -86,8 +122,9 @@ impl PlayerIface {
         let task_args = {
             let mut guard = self.state.lock().await;
             guard.url = Some(uri);
+            guard.current_preset = None;
             match guard.play().await {
-                Ok(()) => start_task_args(&mut guard),
+                Ok(()) => guard.take_task_args(),
                 Err(e) => {
                     tracing::warn!("OpenUri play failed: {e}");
                     None
@@ -95,6 +132,7 @@ impl PlayerIface {
             }
         };
         let _ = self.playback_status_changed(&emitter).await;
+        emit_current_preset_changed(emitter.connection()).await;
         if let Some((url, socket_path, cmd_rx)) = task_args {
             spawn_mpv_event_task(url, socket_path, cmd_rx, self.state.clone(), emitter.connection().clone());
         }
@@ -147,12 +185,12 @@ impl PlayerIface {
 
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        false
+        true
     }
 
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        false
+        true
     }
 
     #[zbus(property)]
@@ -176,16 +214,32 @@ impl PlayerIface {
     }
 }
 
-/// Extracts the arguments needed to spawn an mpv event task after a fresh play() call.
-/// Creates the command channel and registers the sender in PlayerState.
-fn start_task_args(
-    guard: &mut PlayerState,
-) -> Option<(String, PathBuf, mpsc::Receiver<MpvCommand>)> {
-    let url = guard.url.clone()?;
-    let socket_path = guard.socket_path()?.to_path_buf();
-    let (tx, rx) = mpsc::channel(8);
-    guard.set_command_sender(tx);
-    Some((url, socket_path, rx))
+/// Play a named preset: sets URL, starts mpv, updates current_preset, emits signals.
+pub async fn play_preset_url(
+    name: String,
+    url: String,
+    state: Arc<Mutex<PlayerState>>,
+    conn: &zbus::Connection,
+) {
+    let task_args = {
+        let mut guard = state.lock().await;
+        guard.url = Some(url);
+        match guard.play().await {
+            Ok(()) => {
+                guard.current_preset = Some(name);
+                guard.take_task_args()
+            }
+            Err(e) => {
+                tracing::warn!("Failed to play preset: {e}");
+                None
+            }
+        }
+    };
+    emit_playback_status_changed(conn).await;
+    emit_current_preset_changed(conn).await;
+    if let Some((url, socket_path, cmd_rx)) = task_args {
+        spawn_mpv_event_task(url, socket_path, cmd_rx, state, conn.clone());
+    }
 }
 
 pub fn spawn_mpv_event_task(
@@ -251,28 +305,29 @@ pub fn spawn_mpv_event_task(
     });
 }
 
-async fn emit_metadata_changed(conn: &zbus::Connection) {
+pub async fn emit_playback_status_changed(conn: &zbus::Connection) {
     if let Ok(iface_ref) = conn
         .object_server()
         .interface::<_, PlayerIface>(OBJECT_PATH)
         .await
     {
-        let signal_emitter = iface_ref.signal_emitter();
-        let _ = iface_ref.get().await.metadata_changed(&signal_emitter).await;
-    }
-}
-
-async fn emit_playback_status_changed(conn: &zbus::Connection) {
-    if let Ok(iface_ref) = conn
-        .object_server()
-        .interface::<_, PlayerIface>(OBJECT_PATH)
-        .await
-    {
-        let signal_emitter = iface_ref.signal_emitter();
+        let emitter = iface_ref.signal_emitter();
         let _ = iface_ref
             .get()
             .await
-            .playback_status_changed(&signal_emitter)
+            .playback_status_changed(&emitter)
             .await;
     }
 }
+
+pub async fn emit_metadata_changed(conn: &zbus::Connection) {
+    if let Ok(iface_ref) = conn
+        .object_server()
+        .interface::<_, PlayerIface>(OBJECT_PATH)
+        .await
+    {
+        let emitter = iface_ref.signal_emitter();
+        let _ = iface_ref.get().await.metadata_changed(&emitter).await;
+    }
+}
+

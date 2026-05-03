@@ -1,4 +1,5 @@
 pub mod player_iface;
+pub mod presets_iface;
 
 use zbus::interface;
 

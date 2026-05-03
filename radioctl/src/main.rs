@@ -24,6 +24,8 @@ trait Player {
     fn pause(&self) -> zbus::Result<()>;
     fn stop(&self) -> zbus::Result<()>;
     fn play_pause(&self) -> zbus::Result<()>;
+    fn next(&self) -> zbus::Result<()>;
+    fn previous(&self) -> zbus::Result<()>;
     fn open_uri(&self, uri: &str) -> zbus::Result<()>;
 
     #[zbus(property)]
@@ -31,6 +33,21 @@ trait Player {
 
     #[zbus(property)]
     fn metadata(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+}
+
+#[proxy(
+    interface = "org.mpris.MediaPlayer2.radiod",
+    default_service = "org.mpris.MediaPlayer2.radiod",
+    default_path = "/org/mpris/MediaPlayer2"
+)]
+trait RadioPresets {
+    fn play_preset(&self, name: &str) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn presets(&self) -> zbus::Result<Vec<(String, String)>>;
+
+    #[zbus(property)]
+    fn current_preset(&self) -> zbus::Result<String>;
 }
 
 #[derive(Parser)]
@@ -50,10 +67,18 @@ enum Command {
     Stop,
     /// Toggle play/pause
     Toggle,
+    /// Skip to next preset
+    Next,
+    /// Go back to previous preset
+    Previous,
     /// Show current playback status and track info
     Status,
     /// Set the stream URL and start playing immediately
     OpenUri { url: String },
+    /// List configured preset stations
+    Presets,
+    /// Switch to a preset station by name
+    Preset { name: String },
     /// Quit the radiod daemon
     Quit,
 }
@@ -81,21 +106,50 @@ fn run(conn: &Connection, command: Command) -> zbus::Result<()> {
         Command::Pause => PlayerProxyBlocking::new(conn)?.pause()?,
         Command::Stop => PlayerProxyBlocking::new(conn)?.stop()?,
         Command::Toggle => PlayerProxyBlocking::new(conn)?.play_pause()?,
+        Command::Next => PlayerProxyBlocking::new(conn)?.next()?,
+        Command::Previous => PlayerProxyBlocking::new(conn)?.previous()?,
         Command::OpenUri { url } => PlayerProxyBlocking::new(conn)?.open_uri(&url)?,
         Command::Quit => MediaPlayer2ProxyBlocking::new(conn)?.quit()?,
+        Command::Presets => {
+            let proxy = RadioPresetsProxyBlocking::new(conn)?;
+            let presets = proxy.presets()?;
+            let current = proxy.current_preset()?;
+            if presets.is_empty() {
+                println!("No presets configured.");
+            } else {
+                for (name, url) in &presets {
+                    let marker = if *name == current { " *" } else { "" };
+                    println!("{name}{marker}");
+                    println!("  {url}");
+                }
+            }
+        }
+        Command::Preset { name } => {
+            RadioPresetsProxyBlocking::new(conn)?.play_preset(&name)?;
+        }
         Command::Status => {
-            let proxy = PlayerProxyBlocking::new(conn)?;
-            let status = proxy.playback_status()?;
-            let metadata = proxy.metadata()?;
+            let player = PlayerProxyBlocking::new(conn)?;
+            let presets = RadioPresetsProxyBlocking::new(conn)?;
+            let status = player.playback_status()?;
+            let metadata = player.metadata()?;
+            let preset = presets.current_preset()?;
             let url = str_meta(&metadata, "xesam:url");
             let title = str_meta(&metadata, "xesam:title");
             let artist = str_meta(&metadata, "xesam:artist");
             println!("Status: {status}");
+            if !preset.is_empty() {
+                println!("Preset: {preset}");
+            }
             if !url.is_empty() {
                 println!("URL:    {url}");
             }
             if !title.is_empty() {
-                println!("Track:  {}{}", artist, if !artist.is_empty() { format!(" — {title}") } else { title.clone() });
+                let track = if artist.is_empty() {
+                    title
+                } else {
+                    format!("{artist} — {title}")
+                };
+                println!("Track:  {track}");
             }
         }
     }

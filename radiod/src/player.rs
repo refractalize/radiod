@@ -30,6 +30,7 @@ pub struct PlayerState {
     pub url: Option<String>,
     pub status: PlaybackStatus,
     pub metadata: HashMap<String, Value<'static>>,
+    pub current_preset: Option<String>,
     child: Option<Child>,
     socket_path: Option<PathBuf>,
     command_tx: Option<mpsc::Sender<MpvCommand>>,
@@ -50,6 +51,16 @@ impl PlayerState {
 
     pub fn set_command_sender(&mut self, tx: mpsc::Sender<MpvCommand>) {
         self.command_tx = Some(tx);
+    }
+
+    /// Creates the mpv command channel and returns the args needed to spawn an event task.
+    /// Call this immediately after a successful `play()`.
+    pub fn take_task_args(&mut self) -> Option<(String, PathBuf, mpsc::Receiver<MpvCommand>)> {
+        let url = self.url.clone()?;
+        let socket_path = self.socket_path()?.to_path_buf();
+        let (tx, rx) = mpsc::channel(8);
+        self.set_command_sender(tx);
+        Some((url, socket_path, rx))
     }
 
     /// Start playing the current URL. Always spawns a fresh mpv process.
@@ -100,6 +111,7 @@ impl PlayerState {
         }
         self.stop_child().await;
         self.status = PlaybackStatus::Stopped;
+        self.current_preset = None;
     }
 
     /// Pause via IPC, keeping mpv alive.
